@@ -23,6 +23,7 @@ const { CdpCommandPublication } = require('./cdp-publication.mts');
 const { CdpLocalDiagnosticSink } = require('./cdp-local-diagnostics.mts');
 const { FileTrackerOperations } = require('./file-tracker-operations.mts');
 const { FileTrackerReview } = require('./file-tracker-review.mts');
+const { CommandRunOperations } = require('./command-run.mts');
 
 
 class Server
@@ -33,6 +34,7 @@ class Server
     conversation_location = '.';
     #rootDirectory = '.';
     #fileTrackers;
+    #commandRuns = new CommandRunOperations();
     #session_id;
     #client_name;
     #cdpBridge;
@@ -62,6 +64,9 @@ class Server
         const checkpointReview = fileTrackers.createReview();
         this.#commands.set(FileTrackerReview.manifestCommand, checkpointReview.manifest.bind(checkpointReview));
         this.#commands.set(FileTrackerReview.fileCommand, checkpointReview.file.bind(checkpointReview));
+        this.#commands.set(CommandRunOperations.infoCommand, this.#CommandRunInfo.bind(this));
+        this.#commands.set(CommandRunOperations.startCommand, this.#CommandRunStart.bind(this));
+        this.#commands.set(CommandRunOperations.statusCommand, this.#commandRuns.status.bind(this.#commandRuns));
         const mcpAuthorization = new McpAuthorizationCommands();
         this.#commands.set('mcp_open_authorization_url', mcpAuthorization.openAuthorizationUrl.bind(mcpAuthorization));
         const projectPicker = new ProjectPicker(GlobalConfig, () => this.root_dir);
@@ -111,7 +116,10 @@ class Server
     get root_dir() { return this.#rootDirectory; }
     set root_dir(root)
     {
-        if (root !== this.#rootDirectory) this.#fileTrackers?.routeChanged();
+        if (root !== this.#rootDirectory) {
+            this.#fileTrackers?.routeChanged();
+            this.#commandRuns.routeChanged();
+        }
         this.#rootDirectory = root;
     }
 
@@ -120,7 +128,10 @@ class Server
     SetClientName(client_name)
     {
         const normalized = Server.NormalizeClientName(client_name);
-        if (normalized !== this.#client_name) this.#fileTrackers?.routeChanged();
+        if (normalized !== this.#client_name) {
+            this.#fileTrackers?.routeChanged();
+            this.#commandRuns.routeChanged();
+        }
         this.#client_name = normalized;
     }
 
@@ -167,14 +178,22 @@ class Server
                 continue;
             }
             const trackerCommand = FileTrackerOperations.handles(cmd.command) || FileTrackerReview.handles(cmd.command);
-            if (!trackerCommand) {
+            const commandRun = CommandRunOperations.handles(cmd.command);
+            if (commandRun && !CommandRunOperations.acceptsCorrelation(cmd.id)) continue;
+            if (!trackerCommand && !commandRun) {
                 console.log('------------------', new Date().toLocaleString(), '------------------');
                 console.log('incomming command: ', cmd);
             }
             if (FileTrackerOperations.isCaptureHandle(cmd.command) && (typeof cmd.id !== 'string' || !/^[0-9A-Za-z-]+$/.test(cmd.id))) continue;
             const callback = this.#commands.get(cmd.command);
             if (!callback) continue;
-            const reply = this.#DispatchPollCommand(cmd, callback, trackerCommand);
+            if (commandRun) {
+                await this.#DispatchPollCommand(cmd, callback, 'The offered command request could not be processed.')
+                    .catch(() => { console.error('The private command-run reply could not be returned.'); });
+                continue;
+            }
+            const reply = this.#DispatchPollCommand(cmd, callback,
+                trackerCommand ? 'The file tracker command failed unexpectedly.' : undefined);
             if (this.#fileTrackers.capturePending && FileTrackerOperations.isLegacyWrite(cmd.command)) {
                 // A legacy open/commit queued behind a handle must not hold up status or unrelated polling.
                 void reply.catch(() => { console.error('The queued private file tracker command could not be returned.'); });
@@ -183,19 +202,29 @@ class Server
         }
     }
 
-    async #DispatchPollCommand(cmd, callback, trackerCommand)
+    #CommandRunInfo(_request, reply)
+    {
+        this.#commandRuns.info(this.root_dir, reply);
+    }
+
+    #CommandRunStart(request, reply)
+    {
+        this.#commandRuns.start(this.root_dir, request, reply);
+    }
+
+    async #DispatchPollCommand(cmd, callback, privateError)
     {
         const jret = { success: true, msg: "" };
         try { await callback(cmd, jret); }
         catch (err) {
             jret.success = false;
-            if (trackerCommand) jret.msg = 'The file tracker command failed unexpectedly.';
+            if (privateError) jret.msg = privateError;
             else {
                 console.error('failed to invoke function: ', err.stack || err);
                 jret.msg = JSON.stringify(err);
             }
         }
-        if (!trackerCommand) {
+        if (!privateError) {
             console.log('result: ');
             console.log(JSON.stringify(jret));
             console.log('------------------');
