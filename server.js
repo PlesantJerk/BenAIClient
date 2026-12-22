@@ -76,6 +76,7 @@ class Server
         this.#commands.set("get_directories", this.#GetDirectories.bind(this));
         this.#commands.set("get_files", this.#GetFiles.bind(this));
         this.#commands.set("read_file", this.#ReadFile.bind(this));
+        this.#commands.set("read_binary_file", this.#ReadBinaryFile.bind(this));
         this.#commands.set("write_file", this.#WriteFile.bind(this));
         this.#commands.set("append_file", this.#AppendFile.bind(this));
         this.#commands.set("create_directory", this.#CreateDirectory.bind(this));
@@ -224,7 +225,7 @@ class Server
                 jret.msg = JSON.stringify(err);
             }
         }
-        if (!privateError) {
+        if (!privateError && cmd.command !== 'read_binary_file') {
             console.log('result: ');
             console.log(JSON.stringify(jret));
             console.log('------------------');
@@ -401,7 +402,7 @@ class Server
             const content = sJson.content;
             if (typeof content !== 'string' || !content.isWellFormed())
                 throw new Error('Append content must be a well-formed Unicode string.');
-            const filename = await this.#ResolveAppendPath(sJson.file_name);
+            const filename = await this.#ResolveProjectFilePath(sJson.file_name);
             const { O_APPEND, O_CREAT, O_RDWR, O_NOFOLLOW } = fsys.constants;
             const handle = await fsp.open(filename, O_APPEND | O_CREAT | O_RDWR | (O_NOFOLLOW ?? 0));
             try
@@ -421,7 +422,7 @@ class Server
         }
     }
 
-    async #ResolveAppendPath(relativeName)
+    async #ResolveProjectFilePath(relativeName)
     {
         if (typeof relativeName !== 'string' || relativeName.trim() === '')
             throw new Error('Supply a relative project path with a filename.');
@@ -432,13 +433,13 @@ class Server
         const filename = psys.resolve(this.#MapPath(name));
         const relative = psys.relative(root, filename);
         if (!relative || relative === '..' || relative.startsWith(`..${psys.sep}`) || psys.isAbsolute(relative))
-            throw new Error('The append path must stay inside the selected project.');
+            throw new Error('The file path must stay inside the selected project.');
 
-        await this.#CheckAppendPath(root, relative.split(psys.sep));
+        await this.#CheckProjectFilePath(root, relative.split(psys.sep));
         return filename;
     }
 
-    async #CheckAppendPath(root, parts)
+    async #CheckProjectFilePath(root, parts)
     {
         let path = root;
         for (const [index, part] of parts.entries())
@@ -449,9 +450,9 @@ class Server
                 if (leaf && error.code === 'ENOENT') return null;
                 throw error;
             });
-            if (info?.isSymbolicLink()) throw new Error('AppendTextFile does not follow symbolic links or junctions inside the project root.');
+            if (info?.isSymbolicLink()) throw new Error('The file path must not follow symbolic links or junctions inside the project root.');
             if (info && !(leaf ? info.isFile() : info.isDirectory()))
-                throw new Error('The append path must name a regular file in an existing directory.');
+                throw new Error('The file path must name a regular file in an existing directory.');
         }
     }
 
@@ -495,6 +496,21 @@ class Server
     {
         var localDir = this.#MapPath(sJson.dir_name);    
         fsys.mkdirSync(localDir, {recursive: true});
+    }
+
+    async #ReadBinaryFile(sJson, jRet)
+    {
+        try
+        {
+            const filename = await this.#ResolveProjectFilePath(sJson.file_name);
+            const { O_RDONLY, O_NOFOLLOW } = fsys.constants;
+            jRet.msg = await fsp.readFile(filename, { encoding: 'base64', flag: O_RDONLY | (O_NOFOLLOW ?? 0) });
+        }
+        catch (error)
+        {
+            jRet.success = false;
+            jRet.msg = error.code === 'ENOENT' ? `file ${sJson.file_name} not found.` : error.message;
+        }
     }
 
     async #ReadFile(sJson, jRet)
