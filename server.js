@@ -4,25 +4,11 @@ const psys = require('path')
 const { exec: exe_launcher } = require('child_process');
 const util = require('util');
 const startProcessAsync = util.promisify(exe_launcher);
+const { ServerEndpoint } = require('./server-endpoint.mts');
 const { FindInFile } = require('./find-in-files.js');
 const { ConsoleShell } = require('./console-shell.js')
 const { setTimeout: delay } = require('node:timers/promises');
 const { stringify } = require('node:querystring');
-const { takeScreenShot, mouseClick, moveMouse, keyboardSendKey, keyboardSendText,
-    mouseScroll, screenshotToClipboard, DesktopActions } = require('./commands.mts');
-/** @type {typeof import('./desktop-tools.mts')} */
-const { DesktopCommands } = require('./desktop-tools.mts');
-/** @type {typeof import('./project-picker.mts')} */
-const { ProjectPicker } = require('./project-picker.mts');
-/** @type {typeof import('./mcp-authorization-url.mts')} */
-const { McpAuthorizationCommands } = require('./mcp-authorization-url.mts');
-const { GlobalConfig } = require('./ai-config.mts');
-const { CdpClientBridge } = require('./cdp-bridge.mts');
-const { CdpProducer, CdpDiagnosticTransport } = require('./cdp-provenance.mts');
-const { CdpCommandPublication } = require('./cdp-publication.mts');
-const { CdpLocalDiagnosticSink } = require('./cdp-local-diagnostics.mts');
-const { FileTrackerOperations } = require('./file-tracker-operations.mts');
-const { FileTrackerReview } = require('./file-tracker-review.mts');
 const { CommandRunOperations } = require('./command-run.mts');
 
 
@@ -41,20 +27,87 @@ class Server
     #cdpProducer;
     #cdpPublication;
 
-    constructor(config)
+    #endpoint;
+    #localToken;
+    #desktop;
+
+    constructor(config, localToken)
     {
+        this.#endpoint = new ServerEndpoint(config.server_url);
+        if (localToken !== undefined) {
+            if (this.#endpoint.origin !== 'http://127.0.0.1:8080' || !localToken || !config.email || config.client_name !== 'default')
+                throw new Error('A container client requires a local server and its assigned route.');
+            this.#localToken = localToken;
+        }
         this.#session_id = Date.now();
         this.SetClientName(config.client_name);
         this.#sEmail = config.email;
-        const localDiagnostics = CdpLocalDiagnosticSink.shared;
-        this.#cdpBridge = new CdpClientBridge({ route: () => ({clientName:this.#client_name,email:this.#sEmail,rootDirectory:this.root_dir}), handleSignals:true, diagnostic:record=>localDiagnostics.record(record) });
-        this.#cdpProducer = new CdpProducer(() => this.#client_name);
-        const diagnostics = new CdpDiagnosticTransport({producer:this.#cdpProducer,localDropped:()=>Math.min(2147483647,localDiagnostics.droppedRecords+this.#cdpBridge.diagnosticFailures)});
-        this.#cdpPublication = new CdpCommandPublication({diagnostics});
         this.#CShell = new ConsoleShell();
         this.root_dir = config.root_dir;
         this.conversation_location = config.conversation_location;
         this.#commands = new Map();
+        if (!this.#localToken) this.#registerDesktop();
+        this.#commands.set(CommandRunOperations.infoCommand, this.#CommandRunInfo.bind(this));
+        this.#commands.set(CommandRunOperations.startCommand, this.#CommandRunStart.bind(this));
+        this.#commands.set(CommandRunOperations.statusCommand, this.#commandRuns.status.bind(this.#commandRuns));
+        this.#commands.set("get_directories", this.#GetDirectories.bind(this));
+        this.#commands.set("get_files", this.#GetFiles.bind(this));
+        this.#commands.set("read_file", this.#ReadFile.bind(this));
+        this.#commands.set("read_binary_file", this.#ReadBinaryFile.bind(this));
+        this.#commands.set("write_file", this.#WriteFile.bind(this));
+        this.#commands.set("append_file", this.#AppendFile.bind(this));
+        this.#commands.set("create_directory", this.#CreateDirectory.bind(this));
+        this.#commands.set("get_virtual_directory_location", (sJson, jRet) => {
+            jRet.virtual_directory = this.root_dir;
+            jRet.supports_append_text_file = true;
+            if (this.#localToken) this.#describeContainer(jRet);
+        });
+        this.#commands.set("find_in_files", this.#SearchFiles.bind(this));
+        this.#commands.set("create_shell_session", (sJson, jRet)=>{ jRet.session_id=this.#CShell.CreateShell().session_id; });
+        this.#commands.set("send_command_to_console_shell", this.#SendCommandToConsoleShell.bind(this));
+        this.#commands.set("read_screen_from_console_shell", this.#ReadScreenFromConsoleShell.bind(this));
+        this.#commands.set("terminate_shell_session", (sJson, jRet)=>{ this.#CShell.GetSession(Number.parseInt(sJson.session_id)).Terminate(); });
+    }
+
+    #describeContainer(reply)
+    {
+        const os = require('node:os');
+        reply.platform = process.platform;
+        reply.hostname = os.hostname();
+        reply.shell = '/bin/sh';
+        reply.working_directory = process.cwd();
+        reply.scratch_directory = '/tmp/AIWork';
+        reply.addresses = [];
+        for (const [name, addresses] of Object.entries(os.networkInterfaces())) {
+            for (const entry of addresses ?? []) {
+                if (!entry.internal) reply.addresses.push({ name, address:entry.address, family:entry.family });
+            }
+        }
+    }
+
+    #registerDesktop()
+    {
+        const { takeScreenShot, mouseClick, moveMouse, keyboardSendKey, keyboardSendText,
+            mouseScroll, screenshotToClipboard, DesktopActions } = require('./commands.mts');
+        /** @type {typeof import('./desktop-tools.mts')} */
+        const { DesktopCommands } = require('./desktop-tools.mts');
+        /** @type {typeof import('./project-picker.mts')} */
+        const { ProjectPicker } = require('./project-picker.mts');
+        /** @type {typeof import('./mcp-authorization-url.mts')} */
+        const { McpAuthorizationCommands } = require('./mcp-authorization-url.mts');
+        const { GlobalConfig } = require('./ai-config.mts');
+        const { CdpClientBridge } = require('./cdp-bridge.mts');
+        const { CdpProducer, CdpDiagnosticTransport } = require('./cdp-provenance.mts');
+        const { CdpCommandPublication } = require('./cdp-publication.mts');
+        const { CdpLocalDiagnosticSink } = require('./cdp-local-diagnostics.mts');
+        const { FileTrackerOperations } = require('./file-tracker-operations.mts');
+        const { FileTrackerReview } = require('./file-tracker-review.mts');
+        this.#desktop = { CdpClientBridge, FileTrackerOperations, FileTrackerReview };
+        const localDiagnostics = CdpLocalDiagnosticSink.shared;
+        this.#cdpBridge = new CdpClientBridge({ route: () => ({clientName:this.#client_name,email:this.#sEmail,rootDirectory:this.root_dir}), handleSignals:true, diagnostic:record=>localDiagnostics.record(record) });
+        this.#cdpProducer = new CdpProducer(() => this.#client_name);
+        const diagnostics = new CdpDiagnosticTransport({endpoint:this.#endpoint,producer:this.#cdpProducer,localDropped:()=>Math.min(2147483647,localDiagnostics.droppedRecords+this.#cdpBridge.diagnosticFailures)});
+        this.#cdpPublication = new CdpCommandPublication({diagnostics,endpoint:this.#endpoint});
         const fileTrackers = this.#fileTrackers = new FileTrackerOperations(() => ({ rootDirectory: this.root_dir, clientName: this.#client_name, account: this.#sEmail }));
         this.#commands.set(FileTrackerOperations.openCommand, fileTrackers.open.bind(fileTrackers));
         this.#commands.set(FileTrackerOperations.scopedOpenCommand, fileTrackers.openScoped.bind(fileTrackers));
@@ -64,34 +117,15 @@ class Server
         const checkpointReview = fileTrackers.createReview();
         this.#commands.set(FileTrackerReview.manifestCommand, checkpointReview.manifest.bind(checkpointReview));
         this.#commands.set(FileTrackerReview.fileCommand, checkpointReview.file.bind(checkpointReview));
-        this.#commands.set(CommandRunOperations.infoCommand, this.#CommandRunInfo.bind(this));
-        this.#commands.set(CommandRunOperations.startCommand, this.#CommandRunStart.bind(this));
-        this.#commands.set(CommandRunOperations.statusCommand, this.#commandRuns.status.bind(this.#commandRuns));
         const mcpAuthorization = new McpAuthorizationCommands();
         this.#commands.set('mcp_open_authorization_url', mcpAuthorization.openAuthorizationUrl.bind(mcpAuthorization));
         const projectPicker = new ProjectPicker(GlobalConfig, () => this.root_dir);
         this.#commands.set('project_picker_config', projectPicker.configuration.bind(projectPicker));
         this.#commands.set('project_picker_search', projectPicker.search.bind(projectPicker));
         this.#commands.set("select_new_directory", this.#selectNewDirectory.bind(this));
-        this.#commands.set("get_directories", this.#GetDirectories.bind(this));
-        this.#commands.set("get_files", this.#GetFiles.bind(this));
-        this.#commands.set("read_file", this.#ReadFile.bind(this));
-        this.#commands.set("read_binary_file", this.#ReadBinaryFile.bind(this));
-        this.#commands.set("write_file", this.#WriteFile.bind(this));
-        this.#commands.set("append_file", this.#AppendFile.bind(this));
-        this.#commands.set("create_directory", this.#CreateDirectory.bind(this));
         this.#commands.set("record_message", this.#RecordMessage.bind(this));
         this.#commands.set("load_messages", this.#LoadMessages.bind(this));
-        this.#commands.set("get_virtual_directory_location", (sJson, jRet) => {
-            jRet.virtual_directory = this.root_dir;
-            jRet.supports_append_text_file = true;
-        });
         this.#commands.set("execute_powershell", this.#RunPowerShellScript.bind(this));
-        this.#commands.set("find_in_files", this.#SearchFiles.bind(this));
-        this.#commands.set("create_shell_session", (sJson, jRet)=>{ jRet.session_id=this.#CShell.CreateShell().session_id; });
-        this.#commands.set("send_command_to_console_shell", this.#SendCommandToConsoleShell.bind(this));
-        this.#commands.set("read_screen_from_console_shell", this.#ReadScreenFromConsoleShell.bind(this));
-        this.#commands.set("terminate_shell_session", (sJson, jRet)=>{ this.#CShell.GetSession(Number.parseInt(sJson.session_id)).Terminate(); });
         this.#commands.set("get_local_file", this.#GetLocalFile.bind(this));
         this.#commands.set("screen_shot", takeScreenShot);
         this.#commands.set('mouse_move', moveMouse);
@@ -148,6 +182,11 @@ class Server
             }
             catch(err)
             {
+                if (this.#localToken) {
+                    if (cnt++ === 0) console.error('Local client waiting for the web service.');
+                    await delay(1000);
+                    continue;
+                }
                 console.error('unhandled error while polling for command: ', String(err.stack || err));
                 cnt++;
                 if ((cnt%5) === 0)
@@ -163,15 +202,27 @@ class Server
     {
         var ff = new FindInFile(sJson);
         var sPath = this.#MapPath(sJson.path);
-        jRet.found_files = await ff.Search(sPath);        
+        // At / a recursive search would enter Linux device and process files, not just project files.
+        if (this.#localToken && (sPath === '/' || /^\/(proc|dev|sys)(\/|$)/.test(sPath))) {
+            jRet.success = false;
+            jRet.msg = 'Choose a filesystem directory such as ./app or ./data/projects, not a recursive search of / or kernel files.';
+            return;
+        }
+        jRet.found_files = await ff.Search(sPath);
     }
 
     async #Poll()
     {        
-        var resp = await fetch(`https://benai.org/debugger_hook?id=${encodeURIComponent(this.#sEmail)}&session_id=${this.#session_id}&client_name=${encodeURIComponent(this.#client_name)}${this.#cdpProducer.pollQuery()}`, { method: 'get' });
+        const address = this.#endpoint.poll(this.#sEmail, this.#session_id, this.#client_name, this.#cdpProducer?.pollQuery() ?? '');
+        const resp = await this.#request(address, { method:'get' });
         var req = await resp.json();        
         for(var cmd of req)
         {
+            if (this.#localToken) {
+                await this.#dispatchLocal(cmd);
+                continue;
+            }
+            const { CdpClientBridge, FileTrackerOperations, FileTrackerReview } = this.#desktop;
             if (CdpClientBridge.isCdpCandidate(cmd))
             {
                 try { await this.#cdpPublication.execute(cmd, this.#cdpBridge); }
@@ -203,6 +254,30 @@ class Server
         }
     }
 
+    async #request(url, options)
+    {
+        if (this.#localToken) options.headers = { 'X-ChatAblaze-Local': this.#localToken };
+        const response = await fetch(url, { ...options, redirect:'error' });
+        if (response.ok === false) {
+            await response.body?.cancel();
+            throw new Error('Server returned HTTP ' + response.status);
+        }
+        return response;
+    }
+
+    async #dispatchLocal(cmd)
+    {
+        if (typeof cmd?.id !== 'string' || !cmd.id) return;
+        const callback = this.#commands.get(cmd.command);
+        if (!callback) {
+            await this.Reply(cmd.id, { success:false, msg:'This operation is unavailable on the headless Docker client.' });
+            return;
+        }
+        const run = CommandRunOperations.handles(cmd.command);
+        if (run && !CommandRunOperations.acceptsCorrelation(cmd.id)) return;
+        await this.#DispatchPollCommand(cmd, callback, run ? 'The offered command request could not be processed.' : undefined);
+    }
+
     #CommandRunInfo(_request, reply)
     {
         this.#commandRuns.info(this.root_dir, reply);
@@ -221,11 +296,11 @@ class Server
             jret.success = false;
             if (privateError) jret.msg = privateError;
             else {
-                console.error('failed to invoke function: ', err.stack || err);
+                if (!this.#localToken) console.error('failed to invoke function: ', err.stack || err);
                 jret.msg = JSON.stringify(err);
             }
         }
-        if (!privateError && cmd.command !== 'read_binary_file') {
+        if (!this.#localToken && !privateError && cmd.command !== 'read_binary_file') {
             console.log('result: ');
             console.log(JSON.stringify(jret));
             console.log('------------------');
@@ -265,7 +340,6 @@ class Server
         if (ms > 10000) ms = 10000;
         var session_id = Number.parseInt(sJson.session_id);
         var p = this.#CShell.GetSession(session_id);
-        console.log('process: ', p);
         if (p)
         {
             p.SendCommand(sJson.command_line + '\r');
@@ -388,7 +462,7 @@ class Server
         }
         catch(err)
         {
-            console.log('file write error: ', String(err));
+            if (!this.#localToken) console.log('file write error: ', String(err));
             jRet.success = false;
             jRet.msg = String(err);
         }                    
@@ -604,7 +678,7 @@ class Server
     async Reply(sId, payload = {})
     {
         if (payload == null) payload = {};
-        var resp = await fetch(`https://benai.org/debugger_reply?id=${sId}`, { method: 'post', body: JSON.stringify(payload)})
+        const resp = await this.#request(this.#endpoint.reply(sId), { method: 'post', body: JSON.stringify(payload) });
         var text = await resp.text();
     }
 

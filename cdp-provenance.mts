@@ -1,3 +1,4 @@
+import { ServerEndpoint } from './server-endpoint.mts';
 import { hostname } from 'node:os';
 import { randomUUID } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
@@ -54,7 +55,7 @@ export class CdpProducer {
 }
 
 interface CdpDiagnosticEntry {readonly body:string;readonly bytes:number;readonly controller:AbortController;timer:ReturnType<typeof setTimeout>;expired:boolean;resolve?:(accepted:boolean)=>void;}
-export interface CdpDiagnosticTransportOptions {readonly producer:CdpProducer;readonly fetch?:CdpFetch;readonly localDropped?:()=>number;}
+export interface CdpDiagnosticTransportOptions {readonly producer:CdpProducer;readonly endpoint?:ServerEndpoint;readonly fetch?:CdpFetch;readonly localDropped?:()=>number;}
 
 // One bounded lane. If a fetch ignores abort indefinitely it retains only the
 // single active slot; later records expire/drop, never unbounded new requests.
@@ -107,7 +108,7 @@ export class CdpDiagnosticTransport {
         let entry:CdpDiagnosticEntry|undefined;
         while((entry=this.#queue.shift())&&entry.expired)this.#bytes-=entry.bytes;
         if(!entry)return;this.#active=entry;const current=entry;
-        try {Promise.resolve((this.#options.fetch??fetch)('https://benai.org/cdp_diagnostic',{method:'POST',headers:{'content-type':'application/json'},body:entry.body,signal:entry.controller.signal})).then(response=>this.#settled(current,response.status===202),()=>this.#settled(current,false));}
+        try {Promise.resolve((this.#options.fetch??fetch)((this.#options.endpoint??new ServerEndpoint()).diagnostics,{method:'POST',redirect:'error',headers:{'content-type':'application/json'},body:entry.body,signal:entry.controller.signal})).then(response=>this.#settled(current,response.status===202),()=>this.#settled(current,false));}
         catch{this.#settled(current,false);}
     }
     #settled(entry:CdpDiagnosticEntry,accepted:boolean):void {

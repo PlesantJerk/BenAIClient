@@ -1,3 +1,4 @@
+import { ServerEndpoint } from './server-endpoint.mts';
 import { CdpContract } from './cdp-contract.mts';
 import { CdpProducer } from './cdp-provenance.mts';
 import type { CdpDiagnosticTransport, CdpFetch, CdpPublicationMetrics, CdpPublicationScope, CdpPublicationPhase } from './cdp-provenance.mts';
@@ -6,7 +7,7 @@ export interface CdpPublicationBridge {
     handle(command:unknown,entered?:()=>void):Promise<unknown>;
     diagnosticIdentity():{readonly clientInstallId:string;readonly clientIncarnationId:string}|undefined;
 }
-export interface CdpPublicationOptions {readonly diagnostics:CdpDiagnosticTransport;readonly fetch?:CdpFetch;readonly replyDeadlineMs?:number;}
+export interface CdpPublicationOptions {readonly diagnostics:CdpDiagnosticTransport;readonly endpoint?:ServerEndpoint;readonly fetch?:CdpFetch;readonly replyDeadlineMs?:number;}
 export interface CdpPublicationOutcome {
     readonly postAttempted:boolean;
     readonly state:'http-response-settled'|'failed'|'unaddressable';
@@ -58,7 +59,7 @@ export class CdpCommandPublication {
     }
     async #request(id:string,body:string,controller:AbortController,scope:CdpPublicationScope|null,metrics:CdpPublicationMetrics,status:(value:number)=>void):Promise<CdpPublicationOutcome> {
         let response:Response;
-        try {response=await (this.#options.fetch??fetch)('https://benai.org/debugger_reply?id='+encodeURIComponent(id),{method:'POST',body,signal:controller.signal});}
+        try {response=await (this.#options.fetch??fetch)((this.#options.endpoint??new ServerEndpoint()).reply(id),{method:'POST',redirect:'error',body,signal:controller.signal});}
         catch {if(controller.signal.aborted)return {postAttempted:true,state:'failed',serverAcceptance:'unknown',errorCode:'CDP_REPLY_TIMEOUT'};return this.#failure(scope,metrics,'CDP_REPLY_FETCH_FAILED');}
         if(controller.signal.aborted)return {postAttempted:true,state:'failed',serverAcceptance:'unknown',errorCode:'CDP_REPLY_TIMEOUT'};
         status(response.status);this.#phase(scope,'reply-http-status',{...metrics,httpStatus:response.status});

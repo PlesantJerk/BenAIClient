@@ -1,5 +1,6 @@
 {
     "email":"",
+    "server_url":"https://benai.org",
     "client_name":"default",
     "root_dir":"c:\\temp",
     "conversation_location":"c:\\temp\\conversations"

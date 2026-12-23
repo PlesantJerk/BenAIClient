@@ -43,7 +43,7 @@ class ConsoleShellSession
         var shellcmd = "cmd.exe";
         if (process.platform !== "win32")
         {
-            shellcmd = process.env.SHELL;
+            shellcmd = process.env.SHELL || '/bin/sh';
         }
         this.#process = spawn(shellcmd, [], { shell: false });        
         this.#process.stdout.on('data', this.#on_out.bind(this));
@@ -99,7 +99,6 @@ class ConsoleShellSession
     {
         if (this.#process)
         {
-            console.log('CMD BYTES:', Array.from(Buffer.from(sCmd)));
             if(process.platform !== "win32")
             {
                 if (sCmd.endsWith("\n"))
