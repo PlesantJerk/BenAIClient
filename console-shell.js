@@ -1,4 +1,8 @@
 const { spawn } = require('child_process');
+const fs = require('node:fs');
+const { randomUUID } = require('node:crypto');
+const { tmpdir } = require('node:os');
+const { join } = require('node:path');
 const {TempCache} = require('./temp-cache.js')
 
 class ConsoleShell
@@ -29,13 +33,93 @@ class ConsoleShell
     }
 }
 
+// The streams deliver chunks, not lines. Keep the session's scrollback in an
+// unlinked temporary file so a larger follow-up read need not rerun a command.
+class ConsoleHistory
+{
+    #fd;
+    #length = 0;
+    #failure;
+
+    constructor()
+    {
+        const file = join(tmpdir(), `BenAIConsole-${randomUUID()}`);
+        this.#fd = fs.openSync(file, 'wx+', 0o600);
+        try { fs.unlinkSync(file); }
+        catch (error) { this.close(); throw error; }
+    }
+
+    append(text)
+    {
+        if (this.#fd === undefined || this.#failure) return;
+        const bytes = Buffer.from(text, 'utf8');
+        try {
+            for (let at = 0; at < bytes.length;) {
+                const count = fs.writeSync(this.#fd, bytes, at, bytes.length - at, this.#length);
+                if (!count) throw new Error('No progress writing console history.');
+                at += count;
+                this.#length += count;
+            }
+        }
+        catch (error) {
+            // Report storage failures to the reader, never throw out of a stream event.
+            this.#failure = error;
+        }
+    }
+
+    tail(lines)
+    {
+        if (this.#failure) throw this.#failure;
+        if (!this.#length || this.#fd === undefined) return '';
+        const start = lines > 0 ? this.#findStart(lines) : 0;
+        const result = Buffer.allocUnsafe(this.#length - start);
+        this.#read(result, start, result.length);
+        return result.toString('utf8');
+    }
+
+    #findStart(lines)
+    {
+        // Read backwards in blocks, never split a CRLF or count a final EOL as an extra blank line.
+        const block = Buffer.allocUnsafe(Math.min(64 * 1024, this.#length));
+        let next;
+        for (let end = this.#length; end > 0;) {
+            const size = Math.min(block.length, end);
+            end -= size;
+            this.#read(block, end, size);
+            for (let i = size - 1; i >= 0; --i) {
+                const byte = block[i];
+                const boundary = byte === 10 || (byte === 13 && next !== 10);
+                if (boundary && next !== undefined && --lines === 0) return end + i + 1;
+                next = byte;
+            }
+        }
+        return 0;
+    }
+
+    #read(buffer, start, length)
+    {
+        for (let at = 0; at < length;) {
+            const count = fs.readSync(this.#fd, buffer, at, length - at, start + at);
+            if (!count) throw new Error('Unexpected end of console history.');
+            at += count;
+        }
+    }
+
+    close()
+    {
+        if (this.#fd === undefined) return;
+        const fd = this.#fd;
+        this.#fd = undefined;
+        fs.closeSync(fd);
+    }
+}
+
 class ConsoleShellSession
 {
     #session_id;
     #process = null;
     #error = null;
-    #out_buffer = [];    
-    max_buffer_size = 10;
+    #history = new ConsoleHistory();
 
     constructor(session_id)
     {
@@ -45,9 +129,12 @@ class ConsoleShellSession
         {
             shellcmd = process.env.SHELL;
         }
-        this.#process = spawn(shellcmd, [], { shell: false });        
-        this.#process.stdout.on('data', this.#on_out.bind(this));
-        this.#process.stderr.on('data', this.#on_err.bind(this));
+        try { this.#process = spawn(shellcmd, [], { shell: false }); }
+        catch (error) { this.#history.close(); throw error; }
+        // Each pipe needs its own UTF-8 decoder. Record text in event arrival order.
+        const append = this.#history.append.bind(this.#history);
+        this.#process.stdout.setEncoding('utf8').on('data', append);
+        this.#process.stderr.setEncoding('utf8').on('data', append);
         this.#process.on('close', this.#on_close.bind(this));
         this.#process.on('error', this.#on_error.bind(this));
     }
@@ -57,22 +144,6 @@ class ConsoleShellSession
         this.Terminate();
     }
 
-    #on_out(data)
-    {
-        this.#out_buffer.push(data);
-        var overflow = this.#out_buffer.length - this.max_buffer_size;
-        if (overflow > 0)
-        {
-            this.#out_buffer = this.#out_buffer.slice(overflow+this.max_buffer_size/2, this.#out_buffer.length)
-        }
-    }
-
-    #on_err(data)
-    {
-        this.#out_buffer.push(data);
-    }
-
-    
     #on_close(code)
     {
         console.log('session id ', this.#session_id, ' closed with code ', code);
@@ -87,13 +158,8 @@ class ConsoleShellSession
 
     GetStdOut(limitLines = 0)
     {
-        if (limitLines <= 0)
-            return this.#out_buffer.join("");
-        else
-        {
-            return this.#out_buffer.slice(-limitLines).join("");
-        }
-    }    
+        return this.#history.tail(limitLines);
+    }
 
     SendCommand(sCmd)
     {
@@ -115,8 +181,8 @@ class ConsoleShellSession
 
     Terminate()
     {
-        if (this.#process != null)
-            this.#process.kill();
+        try { this.#process?.kill(); }
+        finally { this.#history.close(); }
     }
 
     get is_running()
